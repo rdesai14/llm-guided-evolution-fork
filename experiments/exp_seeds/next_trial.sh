@@ -1,8 +1,9 @@
 #!/bin/bash
 # Seed-circuit experiment (Nov 2026): baseline vs everything on, one trial per arm for each of 5
-# seed circuits (s1 = sota/QuantumVQC/network.py, s2-s5 = sota/QuantumVQC/seeds/<s>.py), 35
+# seed circuits (s1 = sota/QuantumVQC/network.py, s2-s5 = sota/QuantumVQC/seeds/<s>.py; teammates'
+# own seeds <username>_<k> come from make_member_seeds.py), 35
 # generations each, compared with a paired t-test (trial i of both arms starts from seed i).
-# Trials are named <arm>_<seed>, e.g. baseline_s3 or all_s3, listed one per line in
+# Trials are named <arm>_<seed>, e.g. baseline_s3 or all_jcheng410_2, listed one per line in
 # runs/exp_seeds/queue.txt. Each seed needs its PACE seed check in runs/exp_seeds/seeds/<s>_metrics.json.
 # Start the first trial by hand from the repository:  bash runs/exp_seeds/next_trial.sh
 # After that the island controller runs a copy (runs/next_run.sh) when a trial finishes: this
@@ -48,8 +49,8 @@ sed -i 1d $EXP/queue.txt
 # The server port is per person, so two people's servers on one GPU node don't collide.
 PORT=$((8200 + $(id -u) % 700))
 case $T in
-    baseline_s*) SW="LLMGE_CIRCUIT_VIEW=off,LLMGE_QISKIT_RAG=0,LLMGE_QD_MODE=0,LLMGE_QD_DEDUP=0" ;;
-    all_s*)      SW="LLMGE_CIRCUIT_VIEW=ascii,LLMGE_QISKIT_RAG=1,LLMGE_QD_MODE=1,LLMGE_QD_DEDUP=1" ;;
+    baseline_*) SW="LLMGE_CIRCUIT_VIEW=off,LLMGE_QISKIT_RAG=0,LLMGE_QD_MODE=0,LLMGE_QD_DEDUP=0" ;;
+    all_*)      SW="LLMGE_CIRCUIT_VIEW=ascii,LLMGE_QISKIT_RAG=1,LLMGE_QD_MODE=1,LLMGE_QD_DEDUP=1" ;;
     *)           echo "unknown trial $T"; exit 1 ;;
 esac
 SW="$SW,LLMGE_SEED_NETWORK=$PWD/$SEED,LLMGE_PORT=$PORT"
