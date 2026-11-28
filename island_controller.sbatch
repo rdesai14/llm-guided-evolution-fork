@@ -5,7 +5,7 @@
 #SBATCH -p pace-cpu
 #SBATCH -N1 --ntasks-per-node=4
 #SBATCH --mem=16G
-#SBATCH --time=8:30:00   # outlive the 8 h island job so the chain below can run
+#SBATCH --time=12:00:00  # outlive the 8 h island job, which can start an hour or more after this one, so the chain below runs
 #SBATCH --output=run_job_outputs/islands/Report_island_controller-%j.out
 # Island controller arguments:
 # $1 (COUNT): Number of remaining restart iterations
