@@ -1,4 +1,5 @@
 import argparse
+import ast
 import sys
 sys.path.append("src")
 import re
@@ -29,15 +30,41 @@ def retrieve_base_code(idx):
     return split_file(base_network)[1:][idx].strip()
 
 def clean_code_from_llm(code_from_llm):
-    """Cleans the code received from LLM."""
+    """Cleans the code received from LLM.
+
+    Returns the longest non-empty fenced segment. Taking only the first segment
+    lost real answers: Llama-3.3 regularly opens with an EMPTY fence and then the
+    code ("```python\n```import numpy ..."), so the first segment is "" (2026-10-08).
+    Segments that parse as Python beat prose ones. Returns "ERROR" when nothing is fenced.
+    """
     try:
-        # Extract and clean code assuming it is enclosed in triple backticks
-        return '\n'.join(code_from_llm.strip().split("```")[1].split('\n')[1:]).strip()
-    except (IndexError, AttributeError) as e:
-        # Print an error message if the code extraction fails
+        segments = code_from_llm.strip().split("```")[1:]
+    except AttributeError:
+        segments = []
+    candidates = []
+    for k, seg in enumerate(segments):
+        lines = seg.split('\n')
+        # drop a language tag ("python", "py") on the fence line
+        if lines and re.fullmatch(r"\s*[A-Za-z0-9_+-]*\s*", lines[0]):
+            lines = lines[1:]
+        body = '\n'.join(lines).strip()
+        if body:
+            # Segments at even k sit inside a fence pair; prefer them over the
+            # text between fences, which is usually prose.
+            candidates.append((parses_as_code(body), k % 2 == 0, len(body), body))
+    if not candidates:
         print("Runtime Error: No code was generated or the format is incorrect.")
-        return "ERROR"  # Return ERROR
-        #return ""
+        return "ERROR"
+    return max(candidates)[3]
+
+
+def parses_as_code(body):
+    try:
+        tree = ast.parse(textwrap.dedent(body))
+    except (SyntaxError, ValueError):
+        return False
+    return any(not (isinstance(node, ast.Expr) and isinstance(node.value, (ast.Name, ast.Constant)))
+               for node in tree.body)
 
 def get_llm_code_generator(llm_model):
     # Prefer the local uvicorn-hosted model when configured
@@ -92,7 +119,8 @@ def generate_augmented_code(txt2llm, augment_idx, apply_quality_control, top_p, 
     
     if apply_quality_control:
         base_code = retrieve_base_code(augment_idx)
-        code_from_llm, generate_text = llm_code_generator(txt2llm, return_gen=True, top_p=top_p, temperature=temperature)
+        code_from_llm, generate_text = llm_code_generator(txt2llm, return_gen=True, top_p=top_p, temperature=temperature,
+                                                          max_new_tokens=LLM_OUTPUT_TOKENS)
         temp, counter = None, 0 #default to run the quality control
         while counter < max_gen_attempts and (temp not in ["NC", "OOT", "MS", "ERROR"]): #counter to deal with stubborn 
             if temp == "NC": #regenerate based on error
@@ -114,7 +142,8 @@ def generate_augmented_code(txt2llm, augment_idx, apply_quality_control, top_p, 
             return base_code
 
     else:
-        code_from_llm = llm_code_generator(txt2llm, top_p=top_p, temperature=temperature)
+        code_from_llm = llm_code_generator(txt2llm, top_p=top_p, temperature=temperature,
+                                           max_new_tokens=LLM_OUTPUT_TOKENS)
         box_print("TEXT FROM LLM", print_bbox_len=60, new_line_end=False)
         
         print(code_from_llm)
@@ -125,6 +154,64 @@ def generate_augmented_code(txt2llm, augment_idx, apply_quality_control, top_p, 
     print(code_from_llm)
     
     return code_from_llm 
+
+def function_reply_instruction(code):
+    if not FUNCTION_REPLY or len(code.strip().splitlines()) < FUNCTION_REPLY_MIN_LINES:
+        return ""
+    try:
+        names = [n.name for n in ast.parse(code).body if isinstance(n, ast.FunctionDef)]
+    except SyntaxError:
+        names = []
+    listed = f" It defines {', '.join(names)}." if names else ""
+    return (f"\n\nThis block is long.{listed} Reply with only the complete definitions of the functions "
+            "you change (keep their names and signatures) and any new helper functions; every function you "
+            "do not return is kept unchanged. Return at least one complete function definition; an empty "
+            "code block is discarded.")
+
+
+def output_instruction(long_block):
+    if not OUTPUT_LINE:
+        return ""
+    reply = "only the functions you change" if long_block else "the complete modified code block"
+    return f"\n\nReply with {reply} in one ```python fenced block and nothing after it."
+
+
+def _node_source(lines, node):
+    start = min([node.lineno] + [d.lineno for d in getattr(node, "decorator_list", [])]) - 1
+    return start, node.end_lineno
+
+
+def merge_function_reply(parent, reply):
+    try:
+        parent_tree, reply_tree = ast.parse(parent), ast.parse(reply)
+    except SyntaxError:
+        return reply
+    parent_funcs = {n.name: n for n in parent_tree.body if isinstance(n, ast.FunctionDef)}
+    replaced = [n for n in reply_tree.body if isinstance(n, ast.FunctionDef) and n.name in parent_funcs]
+    if not replaced:
+        return reply
+    parent_lines, reply_lines = parent.splitlines(), reply.splitlines()
+    new_src = {n.name: reply_lines[slice(*_node_source(reply_lines, n))] for n in replaced}
+    extras = []
+    for n in reply_tree.body:
+        if (isinstance(n, ast.FunctionDef) and n.name in parent_funcs) or isinstance(n, ast.If):
+            continue
+        a, b = _node_source(reply_lines, n)
+        extras += reply_lines[a:b] + [""]
+    spans = sorted((_node_source(parent_lines, parent_funcs[name]), name) for name in new_src)
+    merged = list(parent_lines)
+    for (a, b), name in reversed(spans):
+        merged[a:b] = new_src[name]
+    first = min(_node_source(merged, n)[0] for n in ast.parse("\n".join(merged)).body
+                if isinstance(n, ast.FunctionDef))
+    merged[first:first] = extras
+    text = "\n".join(merged)
+    try:
+        ast.parse(text)
+    except SyntaxError:
+        return reply
+    return text
+
 
 def extract_note(txt):
     """Extracts note from the part if present."""

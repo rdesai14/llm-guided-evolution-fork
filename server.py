@@ -1,5 +1,8 @@
+import ast
 import asyncio
 import os
+import re
+import textwrap
 import threading
 import time
 
@@ -10,6 +13,7 @@ os.environ.setdefault("USE_TORCH", "1")
 
 import torch
 import transformers
+from transformers import LogitsProcessor, LogitsProcessorList, StoppingCriteria, StoppingCriteriaList
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from src.cfg.constants import *
@@ -20,6 +24,93 @@ VLM = None  # Gemma critic, loaded at startup only when LLMGE_CIRCUIT_VIEW=gemma
 
 BATCH_SIZE = 8  # num of LLM requests to process at once
 BATCH_WAIT_TIME = 2  # max wait time for batch to fill in s
+
+# Answer stop rule from Aadharsh's branch. Applies to every request, so to every arm:
+# stop a reply once it has a closed code block that parses (FirstCodeBlock), and do not
+# let it end before it has written any code (CodeBeforeEnd).
+STOP_AT_FIRST_CODE_BLOCK = os.getenv("LLMGE_STOP_AT_CODE_BLOCK", "1") == "1"
+CODE_BEFORE_END = os.getenv("LLMGE_CODE_BEFORE_END", "1") == "1"
+_LANG_TAG = re.compile(r"\s*[A-Za-z0-9_+-]*\s*")
+
+
+def parses_as_code(body):
+    try:
+        tree = ast.parse(textwrap.dedent(body))
+    except (SyntaxError, ValueError):
+        return False
+    return any(not (isinstance(node, ast.Expr) and isinstance(node.value, (ast.Name, ast.Constant)))
+               for node in tree.body)
+
+
+def closed_code_block(text):
+    parts = text.split("```")
+    for seg in parts[1:-1]:
+        lines = seg.split("\n")
+        if lines and _LANG_TAG.fullmatch(lines[0]):
+            lines = lines[1:]
+        body = "\n".join(lines).strip()
+        if body.count("\n") >= 1 and parses_as_code(body):
+            return True
+    return False
+
+
+def has_code(text):
+    if closed_code_block(text):
+        return True
+    body = "\n".join(line for line in text.split("\n") if not line.strip().startswith("```")).strip()
+    return body.count("\n") >= 1 and parses_as_code(body)
+
+
+class CodeBeforeEnd(LogitsProcessor):
+    def __init__(self, tokenizer, end_ids, every=8):
+        self.tokenizer, self.every = tokenizer, every
+        self.end_ids = sorted({int(i) for i in end_ids if i is not None})
+        self.start, self.calls, self.ok = None, 0, None
+
+    def __call__(self, input_ids, scores):
+        rows = input_ids.shape[0]
+        if self.start is None or self.ok is None or len(self.ok) != rows or input_ids.shape[1] < self.start:
+            self.start, self.calls = input_ids.shape[1], 0
+            self.ok = torch.zeros(rows, dtype=torch.bool, device=scores.device)
+        self.calls += 1
+        if self.calls % self.every == 0:
+            texts = self.tokenizer.batch_decode(input_ids[:, self.start:], skip_special_tokens=True)
+            for i, text in enumerate(texts):
+                if not self.ok[i] and has_code(text):
+                    self.ok[i] = True
+        blocked = (~self.ok).nonzero(as_tuple=True)[0]
+        if len(blocked) and self.end_ids:
+            ends = torch.tensor(self.end_ids, device=scores.device)
+            scores[blocked.unsqueeze(1), ends.unsqueeze(0)] = -float("inf")
+        return scores
+
+
+def runaway(text, max_imports=30, max_repeats=12):
+    lines = [line.strip() for line in text.split("\n") if line.strip()]
+    if sum(line.startswith(("import ", "from ")) for line in lines) >= max_imports:
+        return True
+    counts = {}
+    for line in lines:
+        counts[line] = counts.get(line, 0) + 1
+    return len(lines) > 40 and max(counts.values()) >= max_repeats
+
+
+class FirstCodeBlock(StoppingCriteria):
+    def __init__(self, tokenizer, every=8):
+        self.tokenizer, self.every, self.start, self.calls = tokenizer, every, None, 0
+
+    def __call__(self, input_ids, scores, **kwargs):
+        if self.start is None:
+            self.start = input_ids.shape[1] - 1
+        self.calls += 1
+        done = torch.zeros(input_ids.shape[0], dtype=torch.bool, device=input_ids.device)
+        if self.calls % self.every:
+            return done
+        texts = self.tokenizer.batch_decode(input_ids[:, self.start:], skip_special_tokens=True)
+        for i, text in enumerate(texts):
+            done[i] = closed_code_block(text) or runaway(text)
+        return done
+
 
 class LLMRequest(BaseModel):
     prompt: str
@@ -138,6 +229,8 @@ class LLMModel:
             do_sample=True,
             batch_size=BATCH_SIZE # for batch support
         )
+        eos = self.model.generation_config.eos_token_id
+        self.end_ids = (list(eos) if isinstance(eos, (list, tuple)) else [eos]) + [self.tokenizer.eos_token_id]
         print("pipeline created", flush=True)
         
         self.request_queue = asyncio.Queue() # queue for holding requests to process
@@ -198,13 +291,19 @@ class LLMModel:
                     top_p = batch[0]["top_p"]
                     
                     start_time = time.time()
-                    
+
+                    extra = {}
+                    if STOP_AT_FIRST_CODE_BLOCK:
+                        extra["stopping_criteria"] = StoppingCriteriaList([FirstCodeBlock(self.tokenizer)])
+                    if CODE_BEFORE_END:
+                        extra["logits_processor"] = LogitsProcessorList([CodeBeforeEnd(self.tokenizer, self.end_ids)])
                     results = await asyncio.to_thread(
                         self.pipeline,
                         prompts,
                         max_new_tokens=max_new_tokens,
                         temperature=temperature,
                         top_p=top_p,
+                        **extra,
                     )
                     
                     response_time = round(time.time() - start_time, 2)

@@ -27,6 +27,16 @@ MODEL_PATH = "/storage/ice-shared/vip-vvk/llm_storage/meta-llama/Llama-3.3-70B-I
 VARIANT_DIR = os.path.join(SOTA_ROOT, "models")
 TRAIN_FILE = os.path.join(SOTA_ROOT, "train.py")
 LLM_MAX_NEW_TOKENS = int(os.getenv("LLM_MAX_NEW_TOKENS", "1648"))
+# Answer handling from Aadharsh's qiskit-llmge branch. These apply to EVERY arm, RAG or not.
+# Output limit each mutation/crossover request sends (before this, submit_mixtral_local's
+# default of 850 was sent). Affordable because server.py now stops at the first code block.
+LLM_OUTPUT_TOKENS = int(os.getenv("LLM_OUTPUT_TOKENS", "2048"))
+# Blocks of >= FUNCTION_REPLY_MIN_LINES lines: ask for only the changed functions and merge
+# them into the parent block (no seed block is that long; only grown blocks trigger it).
+FUNCTION_REPLY = os.getenv("LLMGE_FUNCTION_REPLY", "1") == "1"
+FUNCTION_REPLY_MIN_LINES = int(os.getenv("LLMGE_FUNCTION_REPLY_MIN_LINES", "60"))
+# End every prompt with the same "Reply with ... in one ```python fenced block" line.
+OUTPUT_LINE = os.getenv("LLMGE_OUTPUT_LINE", "1") == "1"
 ISLAND_TEMP_SCRIPT = os.path.join("src", "island_temp_script_{ISLAND_NUM}.sh")
 
 # Where Slurm job outputs are written (matches sbatch --output paths)
@@ -145,7 +155,9 @@ mutation_probability = 0.8 # Probability of mutating an individual
 num_elites = 8
 # Qiskit RAG (from Aadharsh's qiskit-llmge branch): the LLM job appends BM25-retrieved
 # Qiskit notes for the block it edits, the block's contract, and the errors recent
-# children of that block died with. LLMGE_QISKIT_RAG=1 turns it on.
+# children of that block died with. LLMGE_QISKIT_RAG=1 turns it on. With it on, each part
+# has its own switch (src/qiskit_rag.py RAG_FLAG_ENV, LLMGE_RAG_*; all default on except
+# LLMGE_RAG_PLACEBO, which swaps the notes for same-length Python style text).
 QISKIT_RAG = os.getenv("LLMGE_QISKIT_RAG", "0") == "1"
 # Quality diversity (from Deshna's quantum-seeds-qd branch): MAP-Elites parent selection
 # instead of NSGA-II. LLMGE_QD_MODE=1 turns it on; LLMGE_QD_DEDUP=1 also skips training
