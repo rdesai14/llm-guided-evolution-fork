@@ -165,6 +165,11 @@ QISKIT_RAG = os.getenv("LLMGE_QISKIT_RAG", "0") == "1"
 QD_MODE = os.getenv("LLMGE_QD_MODE", "0") == "1"
 QD_DEDUP = os.getenv("LLMGE_QD_DEDUP", "0") == "1"
 QD_GRID_SIZE = 6
+# Paired runs (from Aadharsh's qiskit-llmge branch, experiments/exp_pairs): LLMGE_RANDOM_SEED
+# fixes the selection, pairing and temperature draws; LLMGE_INIT_ONLY=1 builds and scores
+# generation 0, checkpoints it and stops, so both arms of a seed start from that population.
+RANDOM_SEED = int(os.environ["LLMGE_RANDOM_SEED"]) if os.getenv("LLMGE_RANDOM_SEED") else None
+INIT_ONLY = os.getenv("LLMGE_INIT_ONLY", "0") == "1"
 # (lo, hi) bin range per archive axis; values outside are clamped to the edge bins
 QD_NONLOCAL_GATE_RANGE = (0, 24)
 QD_DEPTH_RANGE = (0, 24)

@@ -54,6 +54,7 @@ wait $WRAPPER 2>/dev/null || true
 # Stop once the last generation is checkpointed: cancel the (now idle) server instead
 # of letting it hold 2 GPUs to its time limit, and do not chain another block.
 LAST_GEN=$(( $(grep -oP "^num_generations = \K[0-9]+" src/cfg/constants.py) - 1 ))
+[[ ${LLMGE_INIT_ONLY:-0} == 1 ]] && LAST_GEN=0   # an init run (experiments/exp_pairs) stops after generation 0
 if [[ -f quantum_run/global_data/global_gen_${LAST_GEN}.pkl ]]; then
     echo "Run finished (generation ${LAST_GEN} checkpointed); stopping server $PREV_SERVER_JOB_ID"
     [[ -n "$PREV_SERVER_JOB_ID" ]] && scancel "$PREV_SERVER_JOB_ID"

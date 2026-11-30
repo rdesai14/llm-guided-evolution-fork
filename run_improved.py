@@ -435,11 +435,15 @@ def check4job_completion(job_id, local_output=None, check_interval=60, timeout=3
         time.sleep(check_interval)
         print(f'\t‣ Waiting on check4job_completion LLM job: {job_id} Time: {round(time.time() - start_time)}s Path: {output_file}', flush=True)
         
+_ID_RNG = random.SystemRandom()
+
 def generate_random_string(length=20):
     # Define the characters that can be used in the string
     characters = string.ascii_letters + string.digits
     # Generate a random strconing of specified length
-    random_string = ''.join(random.choice(characters) for i in range(length))
+    # OS entropy, not `random`: ids stay unique when both arms of a pair use one LLMGE_RANDOM_SEED,
+    # and minting them doesn't use up the seeded draws
+    random_string = ''.join(_ID_RNG.choice(characters) for i in range(length))
     random_string = 'xXx'+random_string
     return random_string
     
@@ -610,17 +614,7 @@ def check4results(gene_id):
         GLOBAL_DATA[gene_id]['status'] = 'completed'
         GLOBAL_DATA[gene_id]['fitness'] = fitness
         if QD_MODE:
-            # MAP-Elites coordinates, from the metrics the circuit's fixed header writes
-            try:
-                with open(f'{SOTA_ROOT}/results/{gene_id}_metrics.json', 'r') as file:
-                    metrics = json.load(file)
-                if QD_DEDUP:
-                    GLOBAL_DATA[gene_id]['fingerprint'] = metrics.get('fingerprint')
-                    GLOBAL_DATA[gene_id]['duplicate'] = metrics.get('duplicate', False)
-                if not metrics.get('duplicate'):
-                    GLOBAL_DATA[gene_id]['qd_coords'] = (metrics['two_qubit_gates'], metrics['depth'])
-            except (OSError, KeyError, ValueError) as err:
-                print(f'\t☠ No QD coordinates for {gene_id}: {err}')
+            qd_read_metrics(gene_id)
         # print(f'Model from Gene: {gene_id} Evaluated')
     elif job_done is False:
         GLOBAL_DATA[gene_id]['status'] = 'completed'
@@ -1094,6 +1088,26 @@ def qd_cell(coords):
         cell.append(min(max(idx, 0), QD_GRID_SIZE - 1))
     return tuple(cell)
 
+def qd_read_metrics(gene_id):
+    """MAP-Elites coordinates (and dedup fingerprint), from the metrics the circuit's fixed header writes."""
+    try:
+        with open(f'{SOTA_ROOT}/results/{gene_id}_metrics.json', 'r') as file:
+            metrics = json.load(file)
+        if QD_DEDUP:
+            GLOBAL_DATA[gene_id]['fingerprint'] = metrics.get('fingerprint')
+            GLOBAL_DATA[gene_id]['duplicate'] = metrics.get('duplicate', False)
+        if not metrics.get('duplicate'):
+            GLOBAL_DATA[gene_id]['qd_coords'] = (metrics['two_qubit_gates'], metrics['depth'])
+    except (OSError, KeyError, ValueError) as err:
+        print(f'\t☠ No QD coordinates for {gene_id}: {err}')
+
+def seed_rngs(gen):
+    """Same LLMGE_RANDOM_SEED -> same selection/pairing/temperature draws in both arms at every
+    generation (reseeded per generation so a resumed run stays in step)."""
+    if RANDOM_SEED is not None:
+        random.seed(RANDOM_SEED * 1000 + gen)
+        np.random.seed(RANDOM_SEED * 1000 + gen)
+
 def qd_update(archive, population):
     """Insert evaluated individuals into the archive and print its summary."""
     seen = set(QD_SEEN_FINGERPRINTS)
@@ -1222,10 +1236,21 @@ if __name__ == "__main__":
         QD_SEEN_FINGERPRINTS = global_data.get("QD_SEEN_FINGERPRINTS", {}).get(args.checkpoints, set())
         population = population_data["population"]
         hof = population_data["hof"]
+        if INIT_ONLY:
+            print("-- Generation 0 is already checkpointed; LLMGE_INIT_ONLY=1, stopping --")
+            raise SystemExit(0)
+        if QD_MODE:
+            # a shared generation 0 was scored with QD off, so its circuits have no MAP-Elites
+            # coordinates yet. They have no fingerprints either (the header only computes one with
+            # dedup on), so a later copy of a generation-0 circuit is trained, not skipped.
+            for ind in population:
+                if GLOBAL_DATA.get(ind[0], {}).get('status') == 'completed' and 'qd_coords' not in GLOBAL_DATA[ind[0]]:
+                    qd_read_metrics(ind[0])
     else:
         # Create an initial population
         start_gen = 1
         box_print("CREATING POPULATION FROM SEED CODE")
+        seed_rngs(0)
         population = toolbox.population(n=start_population_size, llm_model=llm_model)
         box_print("Batch Checking Created Genes", print_bbox_len=60, new_line_end=False)
         delayed_creation_check(population)
@@ -1244,10 +1269,31 @@ if __name__ == "__main__":
         qd_update(QD_ARCHIVE, population)
     if QD_DEDUP:
         qd_dedup_update(population)
+    if not population_data:
+        if INIT_ONLY:
+            # both arms start from this population, so top it up here rather than let each arm
+            # rebuild generation 0 on its own (the loop below does that under num_elites valid)
+            for _ in range(max_gen_attempts):
+                valid = sum(ind.fitness.values != INVALID_FITNESS_MAX for ind in population)
+                if valid >= num_elites:
+                    break
+                print(f"ONLY {valid} VALID (< {num_elites}); CREATING {2 * (num_elites - valid)} MORE FROM THE SEED")
+                extra = toolbox.population(n=2 * (num_elites - valid), llm_model=llm_model)
+                delayed_creation_check(extra)
+                for ind in extra:
+                    ind.fitness.values = PLACEHOLDER_FITNESS
+                check_and_update_fitness(extra)
+                population += extra
+        # checkpoint generation 0, so another arm can start from this same population
+        save_checkpoint(0, folder_name=args.checkpoints, global_path=args.global_path)
+        if INIT_ONLY:
+            print(f"-- Generation 0 saved ({len(population)} circuits); LLMGE_INIT_ONLY=1, stopping --")
+            raise SystemExit(0)
     # Evolution
     for gen in range(start_gen, num_generations if migration_gen == 0 else ((start_gen + migration_gen - 1) // migration_gen) * migration_gen + 1):
         GEN_COUNT = gen
         GENERATION = gen
+        seed_rngs(gen)
         TOP_N_GENES = tools.selSPEA2(population, NUM_EOT_ELITES)
         box_print(f"STARTING GENERATION: {gen}", new_line_end=False)
         print_population(population, GLOBAL_DATA)
