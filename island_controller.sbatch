@@ -33,7 +33,23 @@ while squeue -h -u "$USER" -n Islands_script -t PENDING,RUNNING | grep -q .; do 
 uv run python islands_wrapper.py quantum_run \
     --num_islands 1 \
     --llms llama3 \
-    --prompt_groups "FixedPrompts/[cr]o*/*.txt"
+    --prompt_groups "FixedPrompts/[cr]o*/*.txt" &
+WRAPPER=$!
+# The wrapper has hung after printing "Finished evolutionary loop" (all_s1 block 3, Nov 28) until
+# this job's time limit, so the next block was never submitted. Once its island job has come and
+# gone, give it 10 minutes to exit, then stop it and carry on with the chain below.
+SEEN=0
+while kill -0 $WRAPPER 2>/dev/null; do
+    sleep 60
+    if squeue -h -u "$USER" -n Islands_script | grep -q .; then
+        SEEN=1
+    elif (( SEEN )); then
+        sleep 600
+        kill $WRAPPER 2>/dev/null && echo "islands_wrapper still running 10 min after its island job ended; stopped it"
+        break
+    fi
+done
+wait $WRAPPER 2>/dev/null || true
 
 # Stop once the last generation is checkpointed: cancel the (now idle) server instead
 # of letting it hold 2 GPUs to its time limit, and do not chain another block.
