@@ -6,7 +6,9 @@
 # only in the four switches.
 # Trials are <arm>_<seed>, one per line in runs/exp_pairs/queue.txt: baseline_3 and all_3, or
 # baseline_<user>_<k> for teammates, whose seed number comes from their username so nobody repeats
-# anyone else's. A seed's init runs by itself before its first arm; it is not queued.
+# anyone else's. Arms: baseline (everything off), rag, ascii, qd (MAP-Elites + dedup) or all; each
+# is compared with the baseline of the same seed. A seed's init runs by itself before its first
+# arm; it is not queued.
 # Needs the PACE seed check in runs/exp_pairs/seeds/s1_metrics.json (check_seed.sh).
 # Start the first run by hand from the repository:  bash runs/exp_pairs/next_trial.sh
 # After that the island controller runs a copy (runs/next_run.sh) when a run finishes: this archives
@@ -17,7 +19,20 @@ cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"   # this clone, whoev
 EXP=runs/exp_pairs
 SOTA=sota/QuantumVQC
 OFF="LLMGE_CIRCUIT_VIEW=off,LLMGE_QISKIT_RAG=0,LLMGE_QD_MODE=0,LLMGE_QD_DEDUP=0"
-ON="LLMGE_CIRCUIT_VIEW=ascii,LLMGE_QISKIT_RAG=1,LLMGE_QD_MODE=1,LLMGE_QD_DEDUP=1"
+ARMS="baseline|rag|ascii|qd|all"
+switches() {
+    case $1 in
+        baseline) echo "$OFF" ;;
+        rag)      echo "LLMGE_CIRCUIT_VIEW=off,LLMGE_QISKIT_RAG=1,LLMGE_QD_MODE=0,LLMGE_QD_DEDUP=0" ;;
+        ascii)    echo "LLMGE_CIRCUIT_VIEW=ascii,LLMGE_QISKIT_RAG=0,LLMGE_QD_MODE=0,LLMGE_QD_DEDUP=0" ;;
+        qd)       echo "LLMGE_CIRCUIT_VIEW=off,LLMGE_QISKIT_RAG=0,LLMGE_QD_MODE=1,LLMGE_QD_DEDUP=1" ;;
+        all)      echo "LLMGE_CIRCUIT_VIEW=ascii,LLMGE_QISKIT_RAG=1,LLMGE_QD_MODE=1,LLMGE_QD_DEDUP=1" ;;
+    esac
+}
+
+# a mistyped arm would only fail once the runs before it finished, so check the whole queue now
+bad=$(grep -vxE "($ARMS)_[A-Za-z0-9]+(_[0-9]+)?" $EXP/queue.txt || true)
+[[ -n "$bad" ]] && { echo "unknown runs in $EXP/queue.txt (arms are ${ARMS//|/, }):"; echo "$bad"; exit 1; }
 
 # a seed is a number, or <user>_<k>: k plus ten times a number taken from the username
 seed_number() { [[ $1 =~ ^[0-9]+$ ]] && echo "$1" || echo $(( $(printf %s "${1%_*}" | cksum | cut -d' ' -f1) % 100000 * 10 + ${1##*_} )); }
@@ -54,11 +69,7 @@ if [[ -z "$T" ]]; then
 fi
 S=${T#*_}
 INIT=$EXP/init_$S
-case $T in
-    baseline_*) SW=$OFF ;;
-    all_*)      SW=$ON ;;
-    *)          echo "unknown trial $T"; exit 1 ;;
-esac
+SW=$(switches "${T%%_*}")
 if [[ -f $INIT/quantum_run/global_data/global_gen_0.pkl ]]; then
     sed -i 1d $EXP/queue.txt
     # start from a copy of this seed's generation 0; the run resumes from its checkpoint
